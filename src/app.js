@@ -188,6 +188,22 @@
   const meSeat = () => (room && room.local ? (room.cpu ? room.human : ui.view) : me);
   const sid = () => String(store.uid).replace(/[^A-Za-z0-9_~:@+-]/g, '_');
 
+  // サイコロの記録：全部の出目と、騎士を使った直後の7の回数
+  function diceReport() {
+    const R = (S && S.rolls) || []; if (!R.length) return null;
+    const pct = (a, b) => (b ? Math.round(a / b * 1000) / 10 : 0) + '%';
+    const n = R.length, sv = R.filter((r) => r[1] + r[2] === 7).length, K = R.filter((r) => r[3]), ks = K.filter((r) => r[1] + r[2] === 7).length;
+    const sum1 = '全' + n + '回のうち7は' + sv + '回（' + pct(sv, n) + '）。理論上は16.7%';
+    const sum2 = '騎士を使った直後は' + K.length + '回のうち7が' + ks + '回' + (K.length ? '（' + pct(ks, K.length) + '）' : '');
+    const html = '<p class="note">' + sum1 + '。<br>' + sum2 + '。</p><div class="rl">' + R.map((r) => '<span class="' + (r[1] + r[2] === 7 ? 'sv' : '') + (r[3] ? ' kn' : '') + '" style="--pc:' + PCOL[r[0]] + '">' + (r[1] + r[2]) + '</span>').join('') + '</div><p class="note">色は振った人。下線つきは騎士を使った直後の出目。</p>';
+    const text = 'HEXA ISLAND サイコロの記録\n' + sum1 + '\n' + sum2 + '\n\n出目（★は騎士を使った直後）\n' + R.map((r, i) => (i + 1) + '. ' + S.players[r[0]].name + ' ' + (r[1] + r[2]) + '（' + r[1] + '+' + r[2] + '）' + (r[3] ? '★' : '')).join('\n') + '\n\nできごと（新しい順・直近' + S.log.length + '件）\n' + S.log.slice().reverse().join('\n');
+    return { html, text };
+  }
+  function copyText(t) {
+    const ok = () => toast('記録をコピーしました。LINEなどに貼りつけられます'), ng = () => toast('コピーできませんでした');
+    const old = () => { try { const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); const r = document.execCommand('copy'); ta.remove(); r ? ok() : ng(); } catch (e) { ng(); } };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, old); else old();
+  }
   let toastTimer = null;
   function toast(t, ms) { const el = $('#toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), Math.max(ms || 2600, t.length * 110)); }
   // 札が動く様子：画面上のある場所から別の場所へ、札を1枚飛ばす
@@ -723,6 +739,7 @@
         h += '<p class="note">全' + (Math.floor((S.turns || 0) / N) + 1) + '巡。いちばん長い道は' + rl + '本、騎士はいちばん多い人で' + kn + '枚。</p>';
       }
       if (S.diceHist) { const mx = Math.max.apply(null, S.diceHist.concat([1])); h += '<p class="eyebrow">サイコロの出方</p><div class="dh">' + [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => '<div><span>' + (S.diceHist[n] || '') + '</span><i style="height:' + Math.round((S.diceHist[n] || 0) / mx * 44) + 'px" class="' + (n === 7 ? 'sv' : '') + '"></i><b>' + n + '</b></div>').join('') + '</div>'; }
+      { const dr = diceReport(); if (dr) h += dr.html + '<button class="btn ghost" data-a="copylog">記録をコピー</button>'; }
       if (room.local) h += '<button class="btn pri" data-a="' + (room.cpu ? 'cpu' : 'local') + '" data-i="' + N + '">もう一度</button>';
       else if (room.host === store.uid) h += '<button class="btn pri" data-a="start">同じ部屋でもう一度</button>';
       else h += '<p class="note">部屋を作った人が次のゲームを始められます。</p>';
@@ -823,7 +840,8 @@
         h += item('menuAsk', 'leave', room.local ? 'タイトルにもどる' : '部屋を出る', room.local ? '今のゲームをやめる' : '自分だけ部屋から出る') + '</div>';
       }
     } else if (kind === 'log') {
-      h = '<h2>記録</h2><ol class="log">' + S.log.slice().reverse().map((t) => '<li>' + esc(t) + '</li>').join('') + '</ol><button class="btn ghost" data-a="sheet" data-i="menu">メニューにもどる</button>';
+      const dr = diceReport();
+      h = '<h2>記録</h2>' + (dr ? '<p class="eyebrow">サイコロ</p>' + dr.html + '<button class="btn ghost" data-a="copylog">記録をコピー</button><p class="eyebrow">できごと</p>' : '') + '<ol class="log">' + S.log.slice().reverse().map((t) => '<li>' + esc(t) + '</li>').join('') + '</ol><button class="btn ghost" data-a="sheet" data-i="menu">メニューにもどる</button>';
     } else if (kind === 'cost') {
       h = '<h2>コスト表</h2><table class="cost"><tr><th>道</th><td>' + costHtml(E.COST.road) + '</td><td></td></tr><tr><th>開拓地</th><td>' + costHtml(E.COST.settlement) + '</td><td>1点</td></tr><tr><th>都市</th><td>' + costHtml(E.COST.city) + '</td><td>2点・資源2倍</td></tr><tr><th>発展カード</th><td>' + costHtml(E.COST.dev) + '</td><td></td></tr><tr><th>最長交易路</th><td>5本以上で最長</td><td>2点</td></tr><tr><th>最大騎士力</th><td>騎士3枚以上で最多</td><td>2点</td></tr></table><p class="note">自分の番に10点で勝ち。7が出たら、8枚以上持つ人は半分捨てます。</p>';
     }
@@ -895,6 +913,7 @@
       case 'buyDev': { const w = whyNot('dev', m); if (w) { toast(w); break; } } if (act({ t: 'buyDev' })) { const d = S.players[m].devNew; toast(E.DEV_JA[d[d.length - 1]] + ' を引いた'); } break;
       case 'mode': { const w = whyNot(i, m); if (w) { toast(w); break; } ui.mode = ui.mode === i ? null : i; ui.sel = null; render(); break; }
       case 'sheet': ui.sheet = i; if (i === 'trade') { ui.give = E.zero(); ui.want = E.zero(); ui.bankSets = E.zero(); ui.bankGetN = E.zero(); } render(); break;
+      case 'copylog': { const dr = diceReport(); if (dr) copyText(dr.text); break; }
       case 'close': ui.sheet = null; ui.confirm = null; render(); break;
       case 'tab': ui.tab = i; render(); break;
       case 'st': {

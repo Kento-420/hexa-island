@@ -53,8 +53,10 @@
   function shuffle(a, rnd) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
   // ---------- 新しいゲーム ----------
+  // サイコロ・山札・盗みの乱数。使える環境では暗号用の乱数を使う
+  const RND = (typeof crypto !== 'undefined' && crypto.getRandomValues) ? () => crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296 : Math.random;
   function newGame(players, rnd) {
-    rnd = rnd || Math.random;
+    rnd = rnd || RND;
     let hexes;
     for (let tries = 0; tries < 500; tries++) {
       const res = shuffle(['wood', 'wood', 'wood', 'wood', 'sheep', 'sheep', 'sheep', 'sheep', 'wheat', 'wheat', 'wheat', 'wheat', 'brick', 'brick', 'brick', 'ore', 'ore', 'ore', 'desert'], rnd);
@@ -84,12 +86,13 @@
       // 戦績（終わったあとの結果発表に使う）
       stats: players.map(() => ({ gain: 0, rolls: 0, sevens: 0, robbed: 0, stole: 0, disc: 0, trades: 0, bank: 0, built: 0, dev: 0 })),
       diceHist: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], turns: 0,
+      rolls: [], kPre: 0, // 全部の出目 [席, 目1, 目2, 振る前に騎士を使ったか]
     };
   }
 
   // ---------- 判定 ----------
   const name = (S, s) => S.players[s].name;
-  function log(S, t) { S.log.push(t); if (S.log.length > 60) S.log.shift(); }
+  function log(S, t) { S.log.push(t); if (S.log.length > 200) S.log.shift(); }
   const stat = (S, s, k, n) => { if (S.stats && S.stats[s]) S.stats[s][k] = (S.stats[s][k] || 0) + (n === undefined ? 1 : n); };
   const canAfford = (p, cost) => RES.every((r) => (p.res[r] || 0) >= (cost[r] || 0));
   function pay(S, p, cost) { RES.forEach((r) => { const c = cost[r] || 0; p.res[r] -= c; S.bank[r] += c; }); }
@@ -232,7 +235,7 @@
 
   // ---------- 操作 ----------
   function apply(S, seat, a, rnd) {
-    rnd = rnd || Math.random;
+    rnd = rnd || RND;
     const r = step(S, seat, a, rnd);
     if (r.err) return r;
     S.rev++;
@@ -349,6 +352,7 @@
         if (S.phase !== 'roll') return E('今は振れません');
         const d = [1 + Math.floor(rnd() * 6), 1 + Math.floor(rnd() * 6)];
         S.dice = d; const sum = d[0] + d[1];
+        if (S.rolls) S.rolls.push([seat, d[0], d[1], S.kPre ? 1 : 0]);
         if (S.diceHist) S.diceHist[sum]++; stat(S, seat, 'rolls'); if (sum === 7) stat(S, seat, 'sevens');
         log(S, name(S, seat) + ' の出目 ' + sum);
         if (sum === 7) {
@@ -396,6 +400,7 @@
           log(S, name(S, seat) + ' が独占で ' + RES_JA[a.res] + ' を' + n + '枚あつめた');
         } else if (c === 'knight') {
           p.knights++; log(S, name(S, seat) + ' が騎士を使った'); updateArmy(S);
+          if (S.phase === 'roll') S.kPre = 1;
           S.resume = S.phase; S.phase = 'robber';
         } else if (c === 'road') {
           log(S, name(S, seat) + ' が街道建設を使った');
@@ -460,7 +465,7 @@
       case 'cancelTrade': { if (!S.trade) return E('提案がありません'); S.trade = null; return OK; }
       case 'endTurn': {
         if (S.phase !== 'main') return E('今は終われません');
-        S.trade = null; p.dev = p.dev.concat(p.devNew); p.devNew = []; S.devPlayed = false; S.dice = null;
+        S.trade = null; p.dev = p.dev.concat(p.devNew); p.devNew = []; S.devPlayed = false; S.dice = null; S.kPre = 0;
         S.turn = (S.turn + 1) % S.players.length; S.phase = 'roll'; S.turns = (S.turns || 0) + 1;
         return OK;
       }
