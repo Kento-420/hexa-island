@@ -248,6 +248,8 @@
     if (seat < 0 || seat >= S.players.length) return E('席がありません');
     if (S.phase === 'over') return E('ゲームは終わっています');
     const p = S.players[seat], myTurn = seat === S.turn;
+    // 通信が切れた人の席をCPUが代わりに進める／本人がもどったら返す
+    if (a.t === 'sub') { p.cpu = a.on ? 2 : 0; p.sub = a.on ? 1 : 0; return OK; }
 
     // 手番でなくてもできる操作
     if (a.t === 'discard') {

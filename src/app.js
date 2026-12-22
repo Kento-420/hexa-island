@@ -67,7 +67,7 @@
     const docs = new Map(), dsubs = new Map(), csubs = new Map();
     const parent = (p) => p.split('/').slice(0, -1).join('/');
     const list = (par) => { const out = []; docs.forEach((v, k) => { if (parent(k) === par) out.push(Object.assign({ id: k.split('/').pop() }, clone(v))); }); return out.sort((a, b) => (a.id < b.id ? -1 : 1)); };
-    let peer = null, role = null, code = null, conns = [], hc = null, closed = false, lastSeen = 0, pingT = null, retryT = null, saveT = null, connecting = false;
+    let peer = null, role = null, code = null, conns = [], hc = null, closed = false, lastSeen = 0, pingT = null, retryT = null, saveT = null, connecting = false, beatT = null, lastTick = 0;
     const opts = () => (isLocalhost && window.__peerOpts) || {};
     const api = { uid: peerUid, canWrite: true, onStatus: null, onReconnect: null };
     const status = (kind, msg) => { if (api.onStatus) api.onStatus(kind, msg); };
@@ -75,29 +75,60 @@
       if (data === null || data === undefined) docs.delete(path); else docs.set(path, clone(data));
       (dsubs.get(path) || []).slice().forEach((cb) => cb(docs.has(path) ? clone(docs.get(path)) : null));
       const par = parent(path); (csubs.get(par) || []).slice().forEach((cb) => cb(list(par)));
-      if (role === 'host') { clearTimeout(saveT); saveT = setTimeout(() => ls.set('shima.hostdump', JSON.stringify({ code, docs: Array.from(docs.entries()) })), 300); }
+      if (role === 'host') { clearTimeout(saveT); saveT = setTimeout(saveNow, 300); }
     }
+    // 親の盤面の控え。ページを閉じる・隠す直前にも書いておく（開き直したときに最新へもどれるように）
+    const saveNow = () => { clearTimeout(saveT); if (role === 'host' && !closed) ls.set('shima.hostdump', JSON.stringify({ code, docs: Array.from(docs.entries()) })); };
+    const onHide = () => { if (document.visibilityState === 'hidden') saveNow(); };
+    window.addEventListener('pagehide', saveNow); document.addEventListener('visibilitychange', onHide);
     const broadcast = (m) => conns.forEach((c) => { if (c.open) { try { c.send(m); } catch (e) { /* 切れた相手は無視 */ } } });
     function put(path, data) {
       applyLocal(path, data);
       if (role === 'host') broadcast({ k: 'set', p: path, d: data });
       else if (hc && hc.open) { try { hc.send({ k: 'set', p: path, d: data }); } catch (e) { /* つなぎ直しで回復 */ } }
     }
+    // だれがつながっているか（親が持ち、全員に配る）
+    function updatePres() {
+      if (role !== 'host' || closed) return;
+      const ids = [peerUid]; conns.forEach((c) => { if (c.open && c.uid && ids.indexOf(c.uid) < 0) ids.push(c.uid); });
+      const on = {}; ids.sort().forEach((u) => { on[u] = 1; });
+      const path = 'games/' + code + '/pres', cur = docs.get(path);
+      if (cur && JSON.stringify(cur.on) === JSON.stringify(on)) return;
+      put(path, { on });
+    }
+    // 親の接続口が壊れたら、同じコードで作り直す
+    function reopen() {
+      setTimeout(() => {
+        if (closed) return;
+        const q = new window.Peer(PEER_PREFIX + code, opts()); let ok = false;
+        q.on('open', () => { ok = true; if (closed) { try { q.destroy(); } catch (e) { /* 無視 */ } return; } peer = q; wire(q); status('ok', ''); });
+        q.on('error', () => { if (!ok) { try { q.destroy(); } catch (e) { /* 無視 */ } reopen(); } });
+      }, 2500);
+    }
+    function wire(p) {
+        p.on('close', () => { if (closed || peer !== p) return; status('warn', '仲介サーバーとの接続が切れました。部屋を開き直しています…'); reopen(); });
+        p.on('connection', (conn) => {
+          conns.push(conn); conn.last = Date.now();
+          conn.on('open', () => { try { conn.send({ k: 'dump', docs: Array.from(docs.entries()) }); } catch (e) { /* 次のつなぎ直しで送る */ } });
+          conn.on('data', (m) => { conn.last = Date.now(); if (!m) return; if (m.k === 'hello' && typeof m.uid === 'string') { conn.uid = m.uid.slice(0, 24); conns.filter((x) => x !== conn && x.uid === conn.uid).forEach((x) => { conns = conns.filter((y) => y !== x); try { x.close(); } catch (e) { /* 無視 */ } }); updatePres(); } else if (m.k === 'set' && typeof m.p === 'string') { applyLocal(m.p, m.d); broadcast({ k: 'set', p: m.p, d: m.d }); } else if (m.k === 'ping') { try { conn.send({ k: 'pong' }); } catch (e) { /* 無視 */ } } });
+          const drop = () => { conns = conns.filter((x) => x !== conn); updatePres(); };
+          conn.on('close', drop); conn.on('error', drop);
+        });
+        p.on('disconnected', () => { if (closed || peer !== p) return; status('warn', '仲介サーバーとの接続が切れました。つなぎ直しています…'); setTimeout(() => { if (!closed && peer === p && p.disconnected && !p.destroyed) { try { p.reconnect(); } catch (e) { /* 次の機会に */ } } }, 1500); });
+    }
     api.host = (c, restore) => {
       role = 'host'; code = c; if (restore) restore.forEach((kv) => docs.set(kv[0], kv[1]));
       return new Promise((res, rej) => {
         let done = false;
-        peer = new window.Peer(PEER_PREFIX + c, opts());
-        peer.on('open', () => { if (!done) { done = true; res(); } status('ok', ''); });
-        peer.on('connection', (conn) => {
-          conns.push(conn);
-          conn.on('open', () => { try { conn.send({ k: 'dump', docs: Array.from(docs.entries()) }); } catch (e) { /* 次のつなぎ直しで送る */ } });
-          conn.on('data', (m) => { if (!m) return; if (m.k === 'set' && typeof m.p === 'string') { applyLocal(m.p, m.d); broadcast({ k: 'set', p: m.p, d: m.d }); } else if (m.k === 'ping') { try { conn.send({ k: 'pong' }); } catch (e) { /* 無視 */ } } });
-          const drop = () => { conns = conns.filter((x) => x !== conn); };
-          conn.on('close', drop); conn.on('error', drop);
+        const p = peer = new window.Peer(PEER_PREFIX + c, opts());
+        p.on('open', () => {
+          status('ok', ''); if (done) return; done = true; wire(p); updatePres();
+          // 返事のない相手は切れたものとして外す（この端末が眠っていた直後は数えない）
+          lastTick = Date.now();
+          beatT = setInterval(() => { const now = Date.now(); if (now - lastTick > 9000) conns.forEach((x) => { x.last = now; }); lastTick = now; conns.slice().forEach((x) => { if (now - x.last > 16000) { conns = conns.filter((y) => y !== x); try { x.close(); } catch (e) { /* 無視 */ } } }); updatePres(); }, 5000);
+          res();
         });
-        peer.on('disconnected', () => { if (closed) return; status('warn', '仲介サーバーとの接続が切れました。つなぎ直しています…'); setTimeout(() => { if (!closed && peer && peer.disconnected && !peer.destroyed) { try { peer.reconnect(); } catch (e) { /* 次の機会に */ } } }, 1500); });
-        peer.on('error', (e) => { if (!done) { done = true; rej(e); } });
+        p.on('error', (e) => { if (!done) { done = true; rej(e); } });
       });
     };
     function connect(first) {
@@ -110,7 +141,7 @@
         const pr = peer = new window.Peer(undefined, opts());
         pr.on('open', () => {
           const conn = hc = pr.connect(PEER_PREFIX + code, { reliable: true, serialization: 'json' });
-          conn.on('open', () => { lastSeen = Date.now(); });
+          conn.on('open', () => { lastSeen = Date.now(); try { conn.send({ k: 'hello', uid: peerUid }); } catch (e) { /* つなぎ直しで送る */ } });
           conn.on('data', (m) => {
             lastSeen = Date.now(); if (!m) return;
             if (m.k === 'dump') {
@@ -136,8 +167,8 @@
       if (role === 'host') { if (peer.disconnected && !peer.destroyed) { try { peer.reconnect(); } catch (e) { /* 無視 */ } } }
       else if (!(hc && hc.open)) lost(peer);
     };
-    document.addEventListener('visibilitychange', onVis);
-    api.close = () => { closed = true; clearInterval(pingT); clearTimeout(retryT); clearTimeout(saveT); document.removeEventListener('visibilitychange', onVis); try { if (peer) peer.destroy(); } catch (e) { /* 無視 */ } };
+    document.addEventListener('visibilitychange', onVis); window.addEventListener('online', onVis);
+    api.close = () => { closed = true; window.removeEventListener('pagehide', saveNow); document.removeEventListener('visibilitychange', onHide); clearInterval(pingT); clearInterval(beatT); window.removeEventListener('online', onVis); clearTimeout(retryT); clearTimeout(saveT); document.removeEventListener('visibilitychange', onVis); try { if (peer) peer.destroy(); } catch (e) { /* 無視 */ } };
     const sub = (map, p, cb, cur) => { if (!map.has(p)) map.set(p, []); map.get(p).push(cb); setTimeout(() => cb(cur()), 0); return () => map.set(p, map.get(p).filter((x) => x !== cb)); };
     api.set = async (p, d) => put(p, d); api.get = async (p) => (docs.has(p) ? clone(docs.get(p)) : null); api.del = async (p) => put(p, null);
     api.subDoc = (p, cb) => sub(dsubs, p, cb, () => (docs.has(p) ? clone(docs.get(p)) : null));
@@ -199,8 +230,8 @@
     const text = 'HEXA ISLAND サイコロの記録\n' + sum1 + '\n' + sum2 + '\n\n出目（★は騎士を使った直後）\n' + R.map((r, i) => (i + 1) + '. ' + S.players[r[0]].name + ' ' + (r[1] + r[2]) + '（' + r[1] + '+' + r[2] + '）' + (r[3] ? '★' : '')).join('\n') + '\n\nできごと（新しい順・直近' + S.log.length + '件）\n' + S.log.slice().reverse().join('\n');
     return { html, text };
   }
-  function copyText(t) {
-    const ok = () => toast('記録をコピーしました。LINEなどに貼りつけられます'), ng = () => toast('コピーできませんでした');
+  function copyText(t, msg) {
+    const ok = () => toast(msg || '記録をコピーしました。LINEなどに貼りつけられます'), ng = () => toast('コピーできませんでした');
     const old = () => { try { const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); const r = document.execCommand('copy'); ta.remove(); r ? ok() : ng(); } catch (e) { ng(); } };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, old); else old();
   }
@@ -246,16 +277,32 @@
     if (ps) { store = ps; try { await enterRoom(code); } catch (e) { toast(peerErr(e)); } } else toast(peerErr(err));
     busy = false; render();
   }
-  async function joinRoom(code) {
+  // リンクや開き直しから来たとき：自分が親だった部屋なら開き直し、そうでなければ入る
+  function autoEnter(code) {
+    if (needName()) return;
+    let d = null; if (net === 'peer') { try { d = JSON.parse(ls.get('shima.hostdump') || 'null'); } catch (e) { d = null; } }
+    if (d && d.code === code) rehost(code, d.docs); else joinRoom(code, true);
+  }
+  const setUrl = (code) => { if (net !== 'peer') return; try { history.replaceState(null, '', location.pathname + (code ? '?room=' + code : '')); } catch (e) { /* 無視 */ } };
+  const roomLink = () => location.origin + location.pathname + '?room=' + room.code;
+  // つながっているか（親が配る一覧で見る。一覧がまだ無いときは、つながっている扱い）
+  const isOn = (uid) => !room || room.local || net !== 'peer' || !room.pres || !room.pres.on || /^cpu/.test(String(uid)) || (store && uid === store.uid) || !!room.pres.on[uid];
+  let busyMsg = '';
+  async function joinRoom(code, patient) {
     code = normCode(code);
     if (busy || needName()) return;
     if (code.length !== 4) { toast('部屋コードは4文字です'); return; }
     busy = true; render();
     try {
-      if (net === 'peer') { leaveRoom(); const x = makePeerStore(); try { await x.join(code); } catch (e) { x.close(); throw e; } store = x; }
+      if (net === 'peer') { // 親も開き直している最中かもしれないので、リンクや開き直しのときはしばらく探しつづける
+        leaveRoom(); let x = null, err = null; const until = Date.now() + (patient ? 25000 : 0);
+        if (patient) { busyMsg = '部屋 ' + code + ' をさがしています…'; render(); }
+        for (;;) { const y = makePeerStore(); try { await y.join(code); x = y; break; } catch (e) { y.close(); err = e; if (Date.now() > until) break; await wait(2000); } }
+        busyMsg = ''; if (!x) throw err; store = x;
+      }
       if (!(await store.get('games/' + code))) toast('その部屋は見つかりません。コードを確認してください');
       else await enterRoom(code);
-    } catch (e) { if (net === 'peer') toast(peerErr(e)); else fail(e); }
+    } catch (e) { busyMsg = ''; if (net === 'peer') toast(peerErr(e)); else fail(e); }
     busy = false; render();
   }
   function fail(e) {
@@ -264,21 +311,31 @@
   }
   async function enterRoom(code) {
     leaveRoom();
-    room = { code, local: false, host: null, seats: [], inputs: [], unsub: [], slow: false, loaded: false };
-    S = null; me = -1; ui = blankUi(); screen = 'lobby'; ls.set('shima.room', code);
+    room = { code, local: false, host: null, seats: [], inputs: [], unsub: [], slow: false, loaded: false, pres: null };
+    S = null; me = -1; ui = blankUi(); screen = 'lobby'; ls.set('shima.room', code); setUrl(code);
     if (net === 'peer') {
       const r0 = room, ps = store; r0.pstore = ps;
       ps.onStatus = (k, msg) => { if (room !== r0) return; r0.netMsg = k === 'ok' ? '' : msg; render(); };
-      ps.onReconnect = () => { if (room !== r0) return; ui.sentDiscard = false; ui.sentTrade = 0; if (iDrive()) pushState(); render(); };
+      ps.onReconnect = () => {
+        if (room !== r0) return; ui.sentDiscard = false; ui.sentTrade = 0;
+        if (iDrive()) pushState();
+        // 親が古い盤面で開き直していたら、手元の新しい盤面を送って追いつかせる
+        else if (S) ps.get('games/' + r0.code + '/live/state').then((d) => { if (room !== r0 || !S || !d || !(d.rev < S.rev)) return; let o = null; try { o = JSON.parse(d.s); } catch (e) { return; } if (o && o.gameId === S.gameId) pushState(); });
+        render();
+      };
     }
     const base = 'games/' + code;
     const mine = await store.get(base + '/seats/' + sid());
-    if (!mine || mine.name !== myName) await store.set(base + '/seats/' + sid(), { uid: store.uid, name: myName, t: mine ? mine.t : Date.now() });
+    if (!mine || mine.name !== myName) await store.set(base + '/seats/' + sid(), { uid: store.uid, name: myName, t: mine ? mine.t : Date.now(), ready: !!(mine && mine.ready) });
     const r = room, onErr = () => { if (room === r) toast('接続が切れました。ページを開き直してください'); };
     const timer = setTimeout(() => { if (room === r && !r.loaded) { r.slow = true; render(); } }, 10000);
     r.unsub.push(() => clearTimeout(timer));
     r.unsub.push(store.subDoc(base, (d) => { if (room !== r) return; r.host = d ? d.host : null; render(); }, onErr));
-    r.unsub.push(store.subCol(base + '/seats', (l) => { if (room !== r) return; r.loaded = true; r.slow = false; clearTimeout(timer); r.seats = l.sort((a, b) => (a.t || 0) - (b.t || 0)); render(); }, onErr));
+    r.unsub.push(store.subCol(base + '/seats', (l) => { if (room !== r) return; r.loaded = true; r.slow = false; clearTimeout(timer); r.seats = l.sort((a, b) => (a.t || 0) - (b.t || 0));
+      // 切れているあいだに席を外されていたら、入り直す
+      if (!r.leaving && !l.some((s) => s.uid === store.uid)) store.set(base + '/seats/' + sid(), { uid: store.uid, name: myName, t: Date.now(), ready: false }).catch(() => {});
+      render(); }, onErr));
+    r.unsub.push(store.subDoc(base + '/pres', (d) => { if (room !== r) return; r.pres = d; hostFixSubs(); render(); }, onErr));
     r.unsub.push(store.subDoc(base + '/live/state', (d) => {
       if (room !== r) return;
       if (!d) { // 親が「待合にもどる」を選んだ：全員を待合へ戻す
@@ -295,10 +352,32 @@
     if (S && !(d.rev > S.rev)) return;
     let n; try { n = JSON.parse(d.s); } catch (e) { return; }
     S = n; me = S.players.findIndex((p) => p.uid === store.uid); screen = 'game';
-    afterChange(); setTimeout(processInputs, 0);
+    afterChange(); setTimeout(() => { processInputs(); hostFixSubs(); }, 0);
   }
-  function startGame() {
-    const seats = room.seats.slice(0, 4);
+  // 切れた人の席をCPUに代わってもらう／もどったら本人に返す（親だけができる）
+  function setSub(seat, on) {
+    if (!S || !room || room.local || !store || room.host !== store.uid || S.phase === 'over') return;
+    const p = S.players[seat]; if (!p || !!p.sub === !!on || (on && p.cpu)) return;
+    const a = { t: 'sub', on: on ? 1 : 0 }, tp = S.players[S.turn], nobody = !tp.cpu && S.turn !== me && !isOn(tp.uid);
+    if (iDrive() || nobody) { const n = clone(S); if (E.apply(n, seat, a).err) return; S = n; afterChange(); pushState(); return; }
+    const key = S.gameId + ':' + S.rev + ':' + seat + ':' + a.on; if (room.subAsk === key) return; room.subAsk = key;
+    store.set('games/' + room.code + '/inputs/s' + seat, { n: Date.now(), g: S.gameId, a: JSON.stringify(a) }).catch(fail);
+  }
+  function hostFixSubs() { if (!S || !room || room.local || !store || net !== 'peer' || room.host !== store.uid) return; S.players.forEach((p, i) => { if (p.sub && isOn(p.uid)) setSub(i, 0); }); }
+  // 待合で、始めるときに数える席（切れている人は数えない）
+  const liveSeats = () => room.seats.filter((s) => s.cpu || isOn(s.uid));
+  const notReady = () => liveSeats().slice(0, 4).filter((s) => !s.cpu && s.uid !== room.host && !s.ready).length;
+  function exitRoom() {
+    if (room && !room.local && store && !S && room.host !== store.uid) { room.leaving = true; try { store.del('games/' + room.code + '/seats/' + sid()); } catch (e) { /* 無視 */ } }
+    leaveRoom(); ls.set('shima.room', ''); setUrl(''); screen = 'home'; ui = blankUi(); render();
+  }
+  function startGame(fromLobby) {
+    let seats = room.seats.slice(0, 4);
+    if (fromLobby) {
+      if (notReady()) { toast('全員の準備OKを待ってください'); return; }
+      room.seats.filter((s) => !s.cpu && !isOn(s.uid)).forEach((s) => { store.del('games/' + room.code + '/seats/' + s.id).catch(fail); });
+      seats = liveSeats().slice(0, 4);
+    }
     if (seats.length < 2) { toast('2人以上そろってから始めてください'); return; }
     const order = seats.map((s) => ({ uid: s.uid, name: s.name, cpu: s.cpu ? (s.level || 2) : 0 }));
     cpuSent = {};
@@ -614,6 +693,7 @@
     o += '<button class="btn" data-a="create"' + (off || busy ? ' disabled' : '') + '>部屋を作る</button>';
     o += '<div class="row"><input id="code" class="code" maxlength="4" autocomplete="off" autocapitalize="characters" placeholder="部屋コード" aria-label="部屋コード" value="' + esc(codeInput) + '"><button class="btn" data-a="join"' + (off || busy ? ' disabled' : '') + '>入る</button></div>';
     if (saved && !off) o += '<button class="btn ghost" data-a="rejoin" data-i="' + esc(saved) + '">前の部屋 ' + esc(saved) + ' にもどる</button>';
+    if (busyMsg) o += '<p class="note">' + esc(busyMsg) + '</p>';
     if (net === 'checking') o += '<p class="note">オンラインの準備を確認しています…</p>';
     else if (net === 'off') o += '<p class="note warn">オンライン対戦は、Claudeにログインしてこのページを開いたときだけ使えます。</p>';
     else if (net === 'peer') o += '<p class="note">ログイン不要。部屋を作った人の端末が親になります。</p>';
@@ -625,17 +705,20 @@
   const LVJA = { 1: 'よわい', 2: 'ふつう', 3: 'つよい' };
   const lvSeg = () => '<div class="seg" role="group" aria-label="CPUの強さ">' + [1, 2, 3].map((x) => '<button class="' + (cpuLevel === x ? 'on' : '') + '" data-a="lv" data-i="' + x + '" aria-pressed="' + (cpuLevel === x) + '">' + LVJA[x] + '</button>').join('') + '</div>';
   function lobbyHtml() {
-    const host = room.host === store.uid, n = room.seats.length;
+    const host = room.host === store.uid, n = room.seats.length, live = liveSeats(), ln = Math.min(live.length, 4), nr = notReady(), mine = room.seats.findIndex((s) => s.uid === store.uid);
+    const stat = (s, i) => (s.cpu || i >= 4 ? '' : !isOn(s.uid) ? '<span class="pill off">切断</span>' : s.uid === room.host ? '' : s.ready ? '<span class="pill ok">準備OK</span>' : '<span class="pill">準備中</span>');
     let o = '<div class="home"><div class="card"><p class="eyebrow">部屋コード</p><div class="bigcode">' + esc(room.code) + '</div>';
-    o += '<p class="lead">友達にこのコードを伝えて、同じページから入ってもらってください。</p><ul class="seats">';
-    room.seats.forEach((s, i) => { o += '<li><i class="dot" style="background:' + (i < 4 ? '#3fb4a5' : '#9aa') + '"></i>' + esc(s.name) + (s.uid === room.host ? '<span class="pill">ホスト</span>' : '') + (s.uid === store.uid ? '<span class="pill me">あなた</span>' : '') + (s.cpu ? '<span class="pill">' + LVJA[s.level || 2] + '</span>' : '') + (i >= 4 ? '<span class="pill">観戦</span>' : '') + (s.cpu && host ? '<button class="rm" data-a="rmCpu" data-i="' + esc(s.id) + '" aria-label="' + esc(s.name) + 'を外す">×</button>' : '') + '</li>'; });
+    o += '<p class="lead">友達にこのコードを伝えるか、招待リンクを送ってください。</p>' + (net === 'peer' ? '<button class="btn" data-a="copyLink">招待リンクをコピー</button><p class="note">リンクを開くと、コードを打たずにこの部屋に入れます。通信が切れても、同じリンクで同じ席にもどれます。</p>' : '') + '<ul class="seats">';
+    room.seats.forEach((s, i) => { o += '<li><i class="dot" style="background:' + (i < 4 ? '#3fb4a5' : '#9aa') + '"></i>' + esc(s.name) + (s.uid === room.host ? '<span class="pill">ホスト</span>' : '') + (s.uid === store.uid ? '<span class="pill me">あなた</span>' : '') + (s.cpu ? '<span class="pill">' + LVJA[s.level || 2] + '</span>' : '') + (i >= 4 ? '<span class="pill">観戦</span>' : '') + stat(s, i) + (s.cpu && host ? '<button class="rm" data-a="rmCpu" data-i="' + esc(s.id) + '" aria-label="' + esc(s.name) + 'を外す">×</button>' : host && !s.cpu && !isOn(s.uid) ? '<button class="rm" data-a="rmSeat" data-i="' + esc(s.id) + '" aria-label="' + esc(s.name) + 'を外す">×</button>' : '') + '</li>'; });
     if (!n) o += '<li class="muted">' + (room.slow ? 'つながりにくいようです。このまま待ってください…' : '読みこみ中…') + '</li>';
     o += '</ul>';
     if (room.netMsg) o += '<p class="note warn">' + esc(room.netMsg) + '</p>';
     if (host && net === 'peer') o += '<p class="note">この端末が親です。このページを閉じると部屋が止まります。</p>';
     if (host) o += '<div class="sep">CPUを足す</div>' + lvSeg() + '<button class="btn" data-a="addCpu"' + (n >= 4 ? ' disabled' : '') + '>' + (n >= 4 ? '席がいっぱいです' : 'CPUを1人足す') + '</button>';
-    if (host) o += '<button class="btn pri" data-a="start"' + (n < 2 ? ' disabled' : '') + '>この' + Math.min(n, 4) + '人で始める</button><p class="note">3〜4人がおすすめ。席順は始めるときにくじで決まります。</p>';
-    else o += '<p class="note">ホストが始めるのを待っています…</p>';
+    if (host) o += '<button class="btn pri" data-a="start"' + (ln < 2 || nr ? ' disabled' : '') + '>' + (nr ? '準備OKを待っています（あと' + nr + '人）' : 'この' + ln + '人で始める') + '</button><p class="note">3〜4人がおすすめ。席順は始めるときにくじで決まります。</p>';
+    else if (mine >= 4) o += '<p class="note">席がいっぱいなので観戦になります。</p>';
+    else if (mine >= 0 && room.seats[mine].ready) o += '<p class="note">準備OK。ホストが始めるのを待っています…</p><button class="btn" data-a="ready" data-i="0">準備OKを取り消す</button>';
+    else o += '<button class="btn pri" data-a="ready" data-i="1">準備OK</button><p class="note">全員が準備OKになると、ホストが始められます。</p>';
     return o + '<button class="btn ghost" data-a="leave">部屋を出る</button></div></div>';
   }
 
@@ -658,13 +741,22 @@
     }
     return '';
   }
+  // 切れている人のお知らせ。親は、その席をCPUに代わってもらえる
+  function offBar() {
+    if (!S || !room || room.local || S.phase === 'over') return '';
+    const host = room.host === store.uid; let o = '';
+    S.players.forEach((p, i) => { if (!p.cpu && !isOn(p.uid)) o += '<div class="netbar">' + esc(p.name) + ' の通信が切れています。' + (host ? '<button data-a="subCpu" data-i="' + i + '">CPUに代わってもらう</button>' : 'もどるのを待っています…') + '</div>'; });
+    const subs = S.players.filter((p) => p.sub).map((p) => esc(p.name));
+    if (subs.length) o += '<div class="netbar sub">' + subs.join('・') + ' の席はCPUが代わりに進めています（もどったら本人に交代）</div>';
+    return o;
+  }
   function playersHtml(m) {
     let o = '<div class="players n' + S.players.length + '">';
     S.players.forEach((p, s) => {
       // 点数は「まわりから見える分」を出す。自分だけ、勝利点カード込みの本当の点を（ ）で添える。終わったら全員ぶん公開
       const pub = E.publicVP(S, s), tot = E.totalVP(S, s), over = S.phase === 'over';
       const vp = over ? tot : pub, real = !over && s === m && tot > pub ? '<span class="real">（実は' + tot + '）</span>' : '';
-      o += '<button class="pl' + (s === S.turn && S.phase !== 'over' ? ' on' : '') + (s === m ? ' me' : '') + '" style="--pc:' + PCOL[s] + '" data-a="view" data-i="' + s + '">';
+      o += '<button class="pl' + (s === S.turn && S.phase !== 'over' ? ' on' : '') + (s === m ? ' me' : '') + (!p.cpu && !isOn(p.uid) ? ' off' : '') + '" style="--pc:' + PCOL[s] + '" data-a="view" data-i="' + s + '">';
       o += '<span class="pn"><i class="dot"></i>' + esc(p.name) + '</span>';
       const lr = S.longestRoad === s, la = S.largestArmy === s;
       o += '<span class="pv"><b>' + vp + '</b>点' + real + (lr ? '<em>最長+2</em>' : '') + (la ? '<em>騎士+2</em>' : '') + '</span>';
@@ -863,7 +955,7 @@
       const label = sel.k === 'h' ? '盗賊をここへ動かす' : sel.k === 'v' ? (free ? '開拓地をここに置く' : '開拓地を建てる <small>' + costHtml(E.COST.settlement) + '</small>') : sel.k === 'c' ? '都市にする <small>' + costHtml(E.COST.city) + '</small>' : S.phase === 'roadbuilding' ? '道をここに置く（無料）' : free ? '道をここに置く' : '道を置く <small>' + costHtml(E.COST.road) + '</small>';
       bar = '<div class="status mine cf"><span>' + label + '</span><button class="okb" data-a="ok">' + (sel.k === 'h' ? '動かす' : free ? '置く' : '建てる') + '</button><button class="nob" data-a="no">やめる</button></div>';
     } else bar = '<div class="status' + (mine ? ' mine' : '') + '">' + dice + '<span>' + statusText(m) + '</span></div>';
-    return '<div class="game">' + playersHtml(m) + (room.netMsg ? '<div class="netbar">' + esc(room.netMsg) + '</div>' : '') + '<div class="sea">' + boardSVG(S, tg, fx, reveal, robFx) + (room.local ? '' : '<span class="rcode">部屋 ' + esc(room.code) + '</span>') + rollPop() + '</div>'
+    return '<div class="game">' + playersHtml(m) + (room.netMsg ? '<div class="netbar">' + esc(room.netMsg) + '</div>' : '') + offBar() + '<div class="sea">' + boardSVG(S, tg, fx, reveal, robFx) + (room.local ? '' : '<span class="rcode">部屋 ' + esc(room.code) + '</span>') + rollPop() + '</div>'
       + bar + handHtml(m) + actionsHtml(m) + sheetHtml(m) + '</div>';
   }
   function render() {
@@ -886,24 +978,28 @@
     switch (a) {
       case 'create': createRoom(); break;
       case 'join': joinRoom(codeInput); break;
-      case 'rejoin': { let d = null; if (net === 'peer') { try { d = JSON.parse(ls.get('shima.hostdump') || 'null'); } catch (e) { d = null; } } if (d && d.code === i && !needName()) rehost(i, d.docs); else joinRoom(i); break; }
+      case 'rejoin': autoEnter(i); break;
+      case 'copyLink': copyText(roomLink(), '招待リンクをコピーしました。友達に送ってください'); break;
+      case 'ready': { const s = room.seats.find((x) => x.uid === store.uid); if (s) store.set('games/' + room.code + '/seats/' + s.id, { uid: s.uid, name: s.name, t: s.t, ready: i === '1' }).catch(fail); break; }
+      case 'rmSeat': { const s = room.seats.find((x) => x.id === i); if (s && !s.cpu && s.uid !== store.uid && room.host === store.uid) store.del('games/' + room.code + '/seats/' + s.id).catch(fail); break; }
+      case 'subCpu': setSub(+i, 1); break;
       case 'local': startLocal(+i); break;
       case 'cpu': startCpu(+i); break;
       case 'addCpu': { const used = room.seats.map((s) => s.id); const k = [1, 2, 3].find((x) => used.indexOf('cpu' + x) < 0); if (k && room.seats.length < 4) store.set('games/' + room.code + '/seats/cpu' + k, { uid: 'cpu:' + k, name: 'CPU' + k, cpu: true, level: cpuLevel, t: Date.now() }).catch(fail); break; }
       case 'rmCpu': if (/^cpu[1-3]$/.test(i)) store.del('games/' + room.code + '/seats/' + i).catch(fail); break;
       case 'lv': cpuLevel = +i; ls.set('shima.lv', String(cpuLevel)); render(); break;
-      case 'start': startGame(); break;
+      case 'start': startGame(true); break;
       case 'peek': ui.peek = !ui.peek; render(); break;
       case 'menuAsk': ui.confirm = i; render(); break;
       case 'menuNo': ui.confirm = null; render(); break;
       case 'menuDo': {
         const k = ui.confirm; ui.confirm = null; ui.sheet = null;
         if (k === 'restart') { if (room.local) { if (room.cpu) startCpu(S.players.length); else startLocal(S.players.length); } else if (room.host === store.uid) startGame(); }
-        else if (k === 'lobby') { if (!room.local && room.host === store.uid) store.del('games/' + room.code + '/live/state').catch(fail); }
-        else if (k === 'leave') { leaveRoom(); ls.set('shima.room', ''); screen = 'home'; ui = blankUi(); render(); }
+        else if (k === 'lobby') { if (!room.local && room.host === store.uid) { room.seats.forEach((s) => { if (!s.cpu && s.ready) store.set('games/' + room.code + '/seats/' + s.id, { uid: s.uid, name: s.name, t: s.t, ready: false }).catch(fail); }); store.del('games/' + room.code + '/live/state').catch(fail); } }
+        else if (k === 'leave') exitRoom();
         break;
       }
-      case 'leave': leaveRoom(); ls.set('shima.room', ''); screen = 'home'; ui = blankUi(); render(); break;
+      case 'leave': exitRoom(); break;
       case 'view': if (room && room.local && !room.cpu) { ui.view = +i; ui.mode = null; ui.sheet = null; ui.sel = null; render(); } else if (S) { ui.pv = +i; ui.sheet = 'player'; render(); } break;
       case 'pick': ui.sel = { k: el.dataset.k, i: +i }; buzz(6); render(); break;
       case 'no': ui.sel = null; render(); break;
@@ -964,6 +1060,9 @@
       if (!store && !hasPeer && isLocalhost && !window.claude) store = makeMemStore();
     } catch (e) { store = null; }
     net = store ? 'on' : hasPeer ? 'peer' : 'off';
+    // 招待リンクや開き直しで来たときは、そのまま部屋へ
+    const urlRoom = normCode((/[?&]room=([A-Za-z0-9]+)/.exec(location.search) || [])[1]);
+    if (net === 'peer' && urlRoom.length === 4 && screen === 'home' && !room) { codeInput = urlRoom; if (!myName.trim()) toast('名前を入れて「入る」を押すと、部屋 ' + urlRoom + ' に入れます', 6000); else autoEnter(urlRoom); }
     if (screen === 'home') render();
   })();
   if (isLocalhost) window.__shima = { get S() { return S; }, get room() { return room; }, get me() { return me; } };

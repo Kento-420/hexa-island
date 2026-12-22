@@ -61,6 +61,7 @@ input.code{letter-spacing:.3em;text-transform:uppercase;font-variant-numeric:tab
 .seats .sc{margin-left:auto;font-variant-numeric:tabular-nums}
 .pill{font-size:11px;background:var(--sand-2);border-radius:99px;padding:1px 8px;font-weight:700}
 .pill.me{background:var(--teal);color:#fff}
+.pill.ok{background:var(--teal);color:#fff}.pill.off{background:#a23a16;color:#fff}
 
 /* 対戦画面 */
 .game{height:100%;display:flex;flex-direction:column;position:relative;overflow:hidden}
@@ -69,6 +70,7 @@ input.code{letter-spacing:.3em;text-transform:uppercase;font-variant-numeric:tab
 .pl{background:var(--sand);border:0;border-top:5px solid var(--pc);border-radius:10px;padding:3px 6px 5px;display:flex;flex-direction:column;align-items:flex-start;text-align:left;min-width:0;opacity:.72;line-height:1.25}
 .pl.on{opacity:1;box-shadow:0 0 0 3px var(--coral)}
 .pl.me .pn{text-decoration:underline;text-underline-offset:3px}
+.pl.off{filter:grayscale(1)}.pl.off .pn::after{content:'切断';font-size:9px;font-weight:700;color:#a23a16;margin-left:3px}
 .pn{display:flex;align-items:center;gap:4px;font-size:12px;font-weight:700;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pv{font-size:11px;display:flex;align-items:baseline;gap:3px}.pv b{font-size:19px;font-weight:900;font-variant-numeric:tabular-nums}
 .pv{flex-wrap:wrap;row-gap:0}.pv em{font-style:normal;font-size:9.5px;font-weight:900;background:#f5b700;color:var(--ink);border-radius:5px;padding:0 4px;white-space:nowrap}
@@ -174,6 +176,7 @@ h2.win{font-family:var(--display);font-weight:400;font-size:24px;display:flex;al
 .peekb{position:absolute;left:50%;top:92px;transform:translateX(-50%);z-index:5;white-space:nowrap}
 @media (prefers-reduced-motion:reduce){.rk{animation:none}}
 .netbar{background:#a23a16;color:#fff;font-size:12.5px;font-weight:700;padding:4px 10px;text-align:center;margin-top:5px}
+.netbar.sub{background:var(--ink-2)}.netbar button{margin-left:8px;border:0;border-radius:8px;background:#fff;color:#a23a16;font:inherit;font-size:12px;padding:3px 9px}
 .status{background:var(--ink);color:#fff;font-weight:700;font-size:13.5px;padding:7px 12px;display:flex;align-items:center;gap:10px;min-height:38px}
 .status.mine{background:var(--coral)}
 .status.cf{padding:5px 8px 5px 12px;min-height:46px}.status.cf span{flex:1;font-size:14.5px}.status.cf small{font-size:13px;margin-left:4px}
